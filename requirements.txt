@@ -1,0 +1,16 @@
+--index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.org/simple
+
+# CUDA 12.8 build: the only channel with cp314 (Python 3.14) torchaudio wheels.
+torch==2.9.0+cu128
+torchaudio==2.9.0+cu128
+
+transformers>=5.16
+soundcard>=0.4.4
+numpy>=2.0
+
+# Speech detection. Loudness cannot tell speech from music/applause/SFX, and the
+# recogniser turns those into stock phrases ("thank you"). onnxruntime is pulled
+# in by silero-vad's sequence API.
+silero-vad>=6.2
+onnxruntime>=1.16

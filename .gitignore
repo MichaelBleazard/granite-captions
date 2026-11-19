@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+
+# generated at runtime
+overlay_pos.json
+nonlatin_tokens.json
+
+# recorded from the user's own desktop audio at runtime
+testdata/captured_loopback.wav

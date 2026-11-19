@@ -1,0 +1,23 @@
+# Syntax and obvious-error checks only.
+#
+# This app needs Windows, an NVIDIA GPU and WASAPI loopback audio. GitHub
+# runners have none of those, so CI cannot run the recogniser, the overlay or
+# the audio capture. Treat a green tick as "it parses", not "it works" --
+# the real checks are the scripts under Self-checks in the README.
+name: check
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check every module
+        run: python -m compileall -q .
+      - name: Lint for real errors (not style)
+        run: |
+          pip install --quiet ruff
+          ruff check --select E9,F63,F7,F82 .

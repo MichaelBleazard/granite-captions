@@ -8,6 +8,7 @@ window is shown as a live, still-mutable tail.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -55,6 +56,11 @@ def _anchor_match(a: str, b: str) -> bool:
 BUCKET_SEC = 1.0      # coarser buckets = fewer graphs = less VRAM held
 MAX_GRAPH_SEC = 5.0
 MAX_GRAPHS = 5
+
+# Finished caption lines kept in memory. The display needs about a dozen and the
+# transcript is drained 60 times a second, so this is far more than either can
+# use -- it exists only so an all-day session does not grow without limit.
+MAX_HISTORY = 1000
 
 
 @dataclass
@@ -116,24 +122,32 @@ class GraniteCTC:
     def _scan_banned(self) -> set[int]:
         banned: set[int] = set()
         for i in range(self.tokenizer.vocab_size):
-                piece = self.tokenizer.convert_ids_to_tokens([i])[0]
-                for ch in piece.replace("Ġ", "").replace("▁", ""):
-                    if ch.isascii():
+            piece = self.tokenizer.convert_ids_to_tokens([i])[0]
+            for ch in piece.replace("Ġ", "").replace("▁", ""):
+                if ch.isascii():
+                    continue
+                try:
+                    if unicodedata.name(ch).startswith("LATIN"):
                         continue
-                    try:
-                        if unicodedata.name(ch).startswith("LATIN"):
-                            continue
-                    except ValueError:
-                        pass
-                    banned.add(i)
-                    break
+                except ValueError:
+                    pass
+                banned.add(i)
+                break
         return banned
 
     def _load_banned(self, model_id: str) -> set[int]:
         """Scanning 16k tokens costs ~4 s, so do it once and cache beside the code."""
         cache = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "nonlatin_tokens.json")
-        key = f"{model_id}:{self.tokenizer.vocab_size}"
+        # Fingerprint the tokenizer itself, not just how big it is. This exact
+        # model id has already changed upstream once (it started emitting
+        # punctuation). If an update keeps 16384 pieces but renumbers them, a
+        # cache keyed on the size alone bans the wrong ids, and ordinary English
+        # words begin vanishing from captions with no error anywhere.
+        probe = "".join(self.tokenizer.convert_ids_to_tokens(
+            list(range(0, self.tokenizer.vocab_size, 97))))
+        fp = hashlib.sha256(probe.encode("utf-8", "replace")).hexdigest()[:16]
+        key = f"{model_id}:{self.tokenizer.vocab_size}:{fp}"
         try:
             with open(cache, "r", encoding="utf-8") as fh:
                 blob = json.load(fh)
@@ -266,7 +280,9 @@ class GraniteCTC:
                 # Re-argmax ONLY the offending frames. Masking the whole
                 # (frames x 16384) tensor costs ~400 ms under GPU contention,
                 # and game audio is exactly where these tokens fire.
-                rows = logits[torch_from(self, bad)].float()
+                idx = self.torch.as_tensor(bad, device=self.device,
+                                           dtype=self.torch.long)
+                rows = logits[idx].float()
                 fixed = rows.masked_fill(self._ban_mask, float("-inf")).argmax(-1)
                 ids = ids.copy()
                 ids[bad] = fixed.cpu().numpy()
@@ -307,16 +323,6 @@ class GraniteCTC:
         return words
 
 
-def torch_from(asr, idx: np.ndarray):
-    """Index tensor on the model's device, for row-subset gathers."""
-    return asr.torch.as_tensor(idx, device=asr.device, dtype=asr.torch.long)
-
-
-def _rms_db(x: np.ndarray) -> float:
-    if x.size == 0:
-        return -120.0
-    r = float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
-    return 20.0 * np.log10(max(r, 1e-9))
 
 
 class StreamingASR(threading.Thread):
@@ -351,13 +357,15 @@ class StreamingASR(threading.Thread):
         self.stream_time = 0.0
         self.commit_time = 0.0
         self.committed: list[str] = []
-        self.history: list[str] = []  # append-only so transcript indexing stays valid
+        # Finished lines, capped at MAX_HISTORY. `dropped_lines` counts what has
+        # been trimmed off the front so the transcript's numbering survives it.
+        self.history: list[str] = []
+        self.dropped_lines = 0
 
         self._lock = threading.Lock()
         self._caption = ""
         self._stop = threading.Event()
         self.last_infer_ms = 0.0
-        self.peak_db = -120.0
 
         # Line breaks come from the speech gate as audio arrives, not from a
         # sample taken at inference time: a pause only slightly longer than
@@ -371,6 +379,16 @@ class StreamingASR(threading.Thread):
     def caption(self) -> str:
         with self._lock:
             return self._caption
+
+    def lines_since(self, n: int) -> tuple[list[str], int]:
+        """Finished lines after the first `n` ever produced, and the new total.
+
+        Both are read under the lock that trims `history`, so a trim landing
+        between them cannot make the caller skip or repeat a line.
+        """
+        with self._lock:
+            start = max(0, n - self.dropped_lines)
+            return self.history[start:], self.dropped_lines + len(self.history)
 
     def stop(self) -> None:
         self._stop.set()
@@ -448,7 +466,21 @@ class StreamingASR(threading.Thread):
             if score >= best_score:
                 best, best_score = i, score
         if best is not None:
-            return words[best + 1:]
+            out = words[best + 1:]
+            # A drawled vowel comes back as its own token just after the word it
+            # belongs to: "So" commits, then "o" spanning the rest of the drawl
+            # ("So o."). That is a re-reading of the same sound, not a new word.
+            # Matching on text alone would also eat a genuine "he" after "the",
+            # so require the held duration that gives a drawl away -- measured
+            # at 1.6 s here, against 80 ms for a real word that short.
+            while out:
+                frag = out[0].text.strip(_PUNCT).casefold()
+                if (len(frag) <= 2 and out[0].end - out[0].start >= 0.5
+                        and anchor.strip(_PUNCT).casefold().endswith(frag)):
+                    out = out[1:]
+                else:
+                    break
+            return out
         if self.debug:
             print(f"   !! ANCHOR MISS anchor={anchor!r} commit_t={self.commit_time:.2f} "
                   f"cands=" + str([(w.text, round(w.start, 2), round(w.end, 2))
@@ -460,7 +492,12 @@ class StreamingASR(threading.Thread):
         """End the current line at `cutoff` and drop the audio behind it."""
         text = " ".join(self.committed + tail).strip()
         if text:
-            self.history.append(text)
+            with self._lock:
+                self.history.append(text)
+                if len(self.history) > MAX_HISTORY:
+                    drop = len(self.history) - MAX_HISTORY
+                    del self.history[:drop]
+                    self.dropped_lines += drop
         self.committed = []
         self._prev_fresh = []
         self.commit_time = cutoff
@@ -497,7 +534,6 @@ class StreamingASR(threading.Thread):
                 new = np.concatenate(chunks)
                 self.buf = np.concatenate((self.buf, new))
                 self.stream_time += new.size / RATE
-                self.peak_db = _rms_db(new)
                 self.gate.push(new)
                 self._update_gap()
                 dirty = True

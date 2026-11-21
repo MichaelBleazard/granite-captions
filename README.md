@@ -46,14 +46,14 @@ captions-console.bat --debug
 | --- | --- |
 | `Ctrl+Win+G` | **start / stop** captions (works even when not running) |
 | `Ctrl+Alt+C` | hide / show the panel (instant; model stays loaded) |
-| `Ctrl+Alt+M` | unlock / lock the panel for **dragging with the mouse** |
 | `Ctrl+Alt+` arrows | nudge the panel 40 px (any direction, remembered) |
 | `Ctrl+Alt+Q` | quit |
 
-While locked, the panel ignores the mouse entirely so it never steals a click
-from a game. `Ctrl+Alt+M` unlocks it (a blue border appears), you drag it
-anywhere — including onto another monitor — and `Ctrl+Alt+M` locks it again.
-The position is saved to `overlay_pos.json`.
+**Grab the panel and drag it anywhere, any time**, including onto another
+monitor — the same way the Windows Live Captions panel moves. The position is
+saved to `overlay_pos.json`. The trade-off: a panel you can always grab also
+absorbs clicks that land on it, in games included, so park it somewhere you do
+not click. `Ctrl+Alt+` arrows move it without reaching for the mouse.
 
 ### Useful flags
 
@@ -102,16 +102,26 @@ To get live captions out of it:
    energy test.
 
 `overlay.py` mimics the Windows Live Captions panel: a dark rounded box with
-left-aligned text and the last 3 lines scrolling, newest at the bottom. It is a
-borderless, always-on-top Tk window made click-through with
-`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, so it never steals
-focus or clicks from the game, and re-asserts topmost every 1.5 s. The rounded
+left-aligned text and the last 3 lines scrolling, newest at the bottom. It
+reflows the finished lines into **one continuous stream** before wrapping,
+rather than giving each utterance its own line. The recogniser breaks lines on
+silence, and silence falls mid-sentence, so a line per utterance fills the panel
+with two-word orphans ("I wanted to do something." / "For you." / "So."). Those
+breaks still drive the transcript and the audio trimming; they just no longer
+drive the layout. It also collapses a word repeated across a break, keeping the
+later copy: a drawled "guuuys" gets read as "guys. this", which rendered as
+"this This is great." On the recording this was measured from, reflow plus
+collapse took the panel from 6.9% word error to 3.4%. It is a
+borderless, always-on-top Tk window carrying
+`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, so it never takes focus or appears in the
+taskbar, and re-asserts topmost every 1.5 s. `WS_EX_TRANSPARENT` is deliberately
+*not* set, so the panel can be grabbed and dragged at any moment the way the
+Windows one can; the cost is that it absorbs clicks landing on it. The rounded
 corners come from `SetWindowRgn`, because Tk cannot draw an antialiased rounded
 rectangle itself.
 
-It deliberately has **no gear/close buttons** like the real panel: the window is
-click-through, so any button drawn on it would be unclickable. The hotkeys do
-that job instead.
+It deliberately has **no gear/close buttons** like the real panel. The hotkeys
+do that job instead.
 
 ## Measured on one machine (RTX 4070 Ti, Windows 11)
 
@@ -159,14 +169,24 @@ to roughly 8% for about 20 ms more lag.
 
 ## Self-checks
 
+Two of these need no model, no GPU and no sound card, and finish in under a
+second — run them after any change:
+
+```bat
+.venv\Scripts\python test_decimate.py  :: 48->16 kHz resampler, block-split safe
+.venv\Scripts\python test_dedupe.py    :: word dedupe (drawled vowels, repeats)
+```
+
+The rest need the real machine:
+
 ```bat
 .venv\Scripts\python probe_model.py    :: decode correctness + latency benchmark
 .venv\Scripts\python test_capture.py   :: plays speech, records it back via loopback
 .venv\Scripts\python test_stream.py    :: replays a wav and shows captions evolving
-.venv\Scripts\python test_overlay.py   :: overlay only, prints window flags
+.venv\Scripts\python test_overlay.py   :: overlay flags, dragging, caption layout
 .venv\Scripts\python bench_latency.py  :: word-to-screen latency, and where it goes
 .venv\Scripts\python bench_graph.py    :: CUDA graph speedup per window size
-.venv\Scripts\python sweep.py          :: accuracy across engine settings
+.venv\Scripts\python sweep.py          :: what each engine knob costs you
 ```
 
 ## Notes and limits
@@ -192,6 +212,15 @@ exclusive mode, or the default output device changed. Run
 
 **Captions lag behind or words get dropped.** Something else is saturating the
 GPU. Raise `--step` (fewer passes) or run `--device-torch cpu` to check.
+
+**`WARNING: dropping audio`.** The recogniser is more than 2 seconds behind, so
+captured audio is being thrown away and those words will never appear. It is a
+machine that cannot keep up, not a bad model. Almost always it means the model
+landed on the **CPU** — check the `Model ready on ...` line says `cuda`. On a
+machine with no NVIDIA GPU there is no fix beyond raising `--step` a long way
+(try `0.3`); the design assumes a forward pass costs about 6 ms, not 300 ms.
+Run `captions-console.bat` to see the warning at all; `captions.bat` has no
+console.
 
 **Nothing is transcribed although audio is playing.** The level may be below the
 silence gate. Run `captions-console.bat --debug` to watch the window/silence

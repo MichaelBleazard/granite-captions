@@ -1,4 +1,10 @@
-"""Isolate which change costs the first word of an utterance."""
+"""Accuracy of the shipping settings, and what each knob costs when you move it.
+
+Every case starts from the real defaults and changes one thing, so the output
+says what that one knob does. (It used to compare settings from the first
+version -- block_ms=100, step=0.22 -- which stopped telling you anything about
+what actually runs once the defaults moved.)
+"""
 import queue
 import sys
 import threading
@@ -16,6 +22,11 @@ wav = d.astype(np.float32) / 32768.0
 
 TRUTH = ["you should tell it to do this", "take a screenshot of it",
          "enemy spotted near the north bridge", "reloading now cover me"]
+
+# The shipping configuration, mirroring captions.py.
+DEFAULTS = dict(step=0.01, min_buffer=0.05, min_voiced=0.032,
+                right_context=0.65, min_commit=1.0, vad_threshold=0.5)
+BLOCK_MS = 10
 
 asr = GraniteCTC()
 
@@ -43,25 +54,23 @@ def run(block_ms, **kw):
 
 
 def score(lines):
-    ok = sum(1 for a, b in zip(TRUTH, lines) if a == b)
-    return ok, len(lines)
+    return sum(1 for a, b in zip(TRUTH, lines) if a == b)
 
 
 cases = [
-    ("OLD gates, graphs ON",  True,  dict(block_ms=100, step=0.22, min_buffer=0.35, min_voiced=0.2)),
-    ("NEW gates, graphs ON",  True,  dict(block_ms=20,  step=0.08, min_buffer=0.15, min_voiced=0.08)),
-    ("NEW gates, graphs OFF", False, dict(block_ms=20,  step=0.08, min_buffer=0.15, min_voiced=0.08)),
-    ("NEW gates + minbuf .35", True, dict(block_ms=20,  step=0.08, min_buffer=0.35, min_voiced=0.08)),
-    ("NEW gates + minvoiced .2", True, dict(block_ms=20, step=0.08, min_buffer=0.15, min_voiced=0.2)),
-    ("NEW gates + step .22",  True,  dict(block_ms=20,  step=0.22, min_buffer=0.15, min_voiced=0.08)),
+    ("defaults (what ships)",   True,  {}),
+    ("cuda graphs off",         False, {}),
+    ("step 0.03 (less GPU)",    True,  dict(step=0.03)),
+    ("right_context 1.0",       True,  dict(right_context=1.0)),
+    ("min_commit 0.5",          True,  dict(min_commit=0.5)),
+    ("vad_threshold 0.7",       True,  dict(vad_threshold=0.7)),
 ]
 
-for name, graphs, kw in cases:
+for name, graphs, override in cases:
     asr.use_graphs = graphs and asr.device == "cuda"
-    block_ms = kw.pop("block_ms")
-    lines = run(block_ms, **kw)
-    ok, n = score(lines)
-    print(f"\n{name:<26} graphs={graphs}  -> {ok}/4 exact")
+    kw = dict(DEFAULTS, **override)
+    lines = run(BLOCK_MS, **kw)
+    print(f"\n{name:<26} graphs={graphs}  -> {score(lines)}/4 exact")
     for i, ln in enumerate(lines[:4]):
         mark = "  " if i < len(TRUTH) and ln == TRUTH[i] else "<-"
         print(f"   {mark} {ln}")

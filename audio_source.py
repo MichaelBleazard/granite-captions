@@ -85,6 +85,8 @@ class AudioCapture(threading.Thread):
         self.block = int(CAPTURE_RATE * block_ms / 1000)
         self.gain = gain
         self.q: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self.block_ms = block_ms
+        self.dropped = 0
         self.error: BaseException | None = None
         self.device_name = "?"
         self._stop = threading.Event()
@@ -120,7 +122,12 @@ class AudioCapture(threading.Thread):
                     try:
                         self.q.put_nowait(mono)
                     except queue.Full:
-                        pass  # ASR fell behind; drop the oldest-arriving block
+                        # The recogniser is more than 2 s behind, so this block
+                        # is lost and the words in it will never be captioned.
+                        # Staying silent here makes a machine that cannot keep
+                        # up look like a model that cannot transcribe, so count
+                        # it and let the caller say so.
+                        self.dropped += 1
             finally:
                 rec_cm.__exit__(None, None, None)
         except BaseException as exc:  # surfaced by the caller

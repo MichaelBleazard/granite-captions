@@ -17,6 +17,12 @@ RATE = 16000
 FRAME = 512                 # silero v5+ requires exactly this at 16 kHz
 FRAME_SEC = FRAME / RATE    # 32 ms
 
+# Nothing ever asks about audio older than the recognition window (18 s at the
+# very most) plus a trailing-silence walk. Keeping a flag per frame since
+# startup grows without limit -- 112,500 an hour, and captions get left running
+# all day -- so keep two minutes, which is still many times what is queried.
+KEEP_FRAMES = int(120 / FRAME_SEC)
+
 
 class SpeechGate:
     """Tracks which 32 ms frames of the stream contain speech."""
@@ -29,7 +35,8 @@ class SpeechGate:
         self.model = None
         self.torch = None
         self._rest = np.zeros(0, dtype=np.float32)
-        self._flags: list[bool] = []   # one per 32 ms frame from stream start
+        self._flags: list[bool] = []   # one per 32 ms frame, oldest kept first
+        self._base = 0                 # frames already dropped off the front
         self.error: str | None = None
         if enabled:
             try:
@@ -42,15 +49,6 @@ class SpeechGate:
             except Exception as exc:   # fall back to the old energy gate
                 self.error = f"{type(exc).__name__}: {exc}"
                 self.enabled = False
-
-    def reset(self) -> None:
-        self._rest = np.zeros(0, dtype=np.float32)
-        self._flags = []
-        if self.model is not None:
-            try:
-                self.model.reset_states()
-            except Exception:
-                pass
 
     def push(self, new: np.ndarray) -> None:
         """Feed newly arrived audio; blocks may be any length."""
@@ -66,19 +64,23 @@ class SpeechGate:
             f = frames.astype(np.float64)
             db = 10.0 * np.log10(np.maximum(np.mean(f * f, axis=1), 1e-18))
             self._flags.extend(bool(x) for x in (db > self.silence_db))
-            return
-        torch = self.torch
-        with torch.no_grad():
-            for i in range(n):
-                prob = self.model(torch.from_numpy(frames[i].copy()), RATE).item()
-                self._flags.append(prob >= self.threshold)
+        else:
+            torch = self.torch
+            with torch.no_grad():
+                for i in range(n):
+                    prob = self.model(torch.from_numpy(frames[i].copy()), RATE).item()
+                    self._flags.append(prob >= self.threshold)
+        if len(self._flags) > KEEP_FRAMES:
+            drop = len(self._flags) - KEEP_FRAMES
+            del self._flags[:drop]
+            self._base += drop
 
     # ---- queries, all in absolute stream seconds -------------------------
     def _slice(self, t0: float, t1: float) -> list[bool]:
         if not self._flags:
             return []
-        i0 = max(0, int(t0 / FRAME_SEC))
-        i1 = min(len(self._flags), int(np.ceil(t1 / FRAME_SEC)))
+        i0 = max(0, int(t0 / FRAME_SEC) - self._base)
+        i1 = min(len(self._flags), int(np.ceil(t1 / FRAME_SEC)) - self._base)
         return self._flags[i0:i1] if i1 > i0 else []
 
     def speech_seconds(self, t0: float, t1: float) -> float:
@@ -88,10 +90,10 @@ class SpeechGate:
         return any(self._slice(t0, t1))
 
     def trailing_silence(self, upto: float) -> float:
-        """Seconds of non-speech ending at `upto`."""
+        """Seconds of non-speech ending at `upto`, capped by what is retained."""
         if not self._flags:
             return 0.0
-        i = min(len(self._flags), int(upto / FRAME_SEC))
+        i = min(len(self._flags), int(upto / FRAME_SEC) - self._base)
         quiet = 0
         while i - 1 >= 0 and not self._flags[i - 1]:
             quiet += 1
@@ -100,7 +102,7 @@ class SpeechGate:
 
     def frames_ready(self) -> float:
         """Stream seconds that have been analysed so far."""
-        return len(self._flags) * FRAME_SEC
+        return (self._base + len(self._flags)) * FRAME_SEC
 
 
 if __name__ == "__main__":

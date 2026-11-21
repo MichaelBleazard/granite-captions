@@ -1,11 +1,12 @@
-"""Always-on-top, click-through caption overlay for Windows.
+"""Always-on-top, draggable caption overlay for Windows.
 
 Styled after the Windows Live Captions panel: a dark rounded box with
 left-aligned text and a few lines of scrolling history, newest at the bottom.
 
-The panel ignores the mouse so it never steals clicks from a game. Press
-Ctrl+Alt+M to unlock it, drag it anywhere (including onto another monitor),
-then press Ctrl+Alt+M again to lock it. The position is remembered.
+Drag it anywhere with the mouse, including onto another monitor, the way the
+Windows panel does. The position is remembered. Being grabbable at all times
+means it also swallows clicks that land on it, in games included -- that is
+the trade for matching Live Captions' feel.
 
 Styles:
   panel  - the Live Captions look (default)
@@ -25,6 +26,13 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 user32.GetAncestor.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+# Declaring these matters. Without argtypes ctypes passes the handles as 32-bit
+# ints, the x64 ABI reads hWndInsertAfter as a garbage pointer, and SetWindowPos
+# fails and returns 0 -- silently, since nothing checks the return.
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_uint]
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -32,7 +40,7 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
 
-HWND_TOPMOST = -1
+HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
@@ -45,7 +53,7 @@ MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 PM_REMOVE = 0x0001
 
-HK_TOGGLE, HK_QUIT, HK_UP, HK_DOWN, HK_MOVE, HK_LEFT, HK_RIGHT = 1, 2, 3, 4, 5, 6, 7
+HK_TOGGLE, HK_QUIT, HK_UP, HK_DOWN, HK_LEFT, HK_RIGHT = 1, 2, 3, 4, 5, 6
 NUDGE = 40
 
 # Virtual-desktop metrics, so the panel can be dragged onto any monitor.
@@ -53,6 +61,14 @@ SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
 
 CORNER_RADIUS = 14
+
+# Local copy rather than importing from asr_engine: that module pulls in torch,
+# and the overlay must stay startable (and testable) without it.
+_PUNCT = ".,!?;:\"')]}’”"
+
+
+def _same_word(a: str, b: str) -> bool:
+    return a.strip(_PUNCT).casefold() == b.strip(_PUNCT).casefold()
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overlay_pos.json")
 
@@ -79,10 +95,8 @@ class CaptionOverlay:
         self.fg = fg
         self.bg = bg
         self.visible = True
-        self.move_mode = False
         self.on_quit = None
         self._drag: tuple[int, int] | None = None
-        self._paragraphs: list[str] = []
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -111,6 +125,7 @@ class CaptionOverlay:
         self.canvas = tk.Canvas(self.root, width=self.width, height=self.height,
                                 highlightthickness=0, bd=0, bg=self.canvas_bg)
         self.canvas.pack()
+        self.canvas.configure(cursor="fleur")   # it can be grabbed; show that
         self.canvas.bind("<Button-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._drag_to)
         self.canvas.bind("<ButtonRelease-1>", self._release)
@@ -141,9 +156,20 @@ class CaptionOverlay:
         """
         return user32.GetAncestor(self.root.winfo_id(), GA_ROOT) or self.root.winfo_id()
 
-    def _place(self) -> None:
+    def _clamp(self) -> None:
         self.x = max(self.vx, min(self.vx + self.vw - self.width, self.x))
         self.y = max(self.vy, min(self.vy + self.vh - self.height, self.y))
+
+    def _place(self) -> None:
+        """Move the window.
+
+        root.geometry() rather than SetWindowPos: measured at 0.001 ms against
+        0.674 ms, because Tk only queues the request and coalesces the repaint
+        into its event loop, whereas SetWindowPos repaints the layered window
+        synchronously on every call. Fine for one nudge, 670x too expensive at
+        mouse-motion rates.
+        """
+        self._clamp()
         self.root.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
 
     def _round_corners(self) -> None:
@@ -160,25 +186,24 @@ class CaptionOverlay:
         user32.SetWindowRgn(self._hwnd(), rgn, True)
 
     def _apply_styles(self) -> None:
-        """Keep the ex-styles matching the current mode.
+        """Re-assert the ex-styles.
 
         Tk rewrites the ex-style whenever it touches window attributes, so this
-        runs periodically rather than being assumed to stick. While unlocked the
-        panel must NOT be WS_EX_TRANSPARENT, or the mouse would pass straight
-        through it and it could not be dragged.
+        runs periodically rather than being assumed to stick. WS_EX_TRANSPARENT
+        is deliberately cleared: the panel is grabbable at all times, like the
+        Windows one, so the mouse must not pass through it.
         """
         hwnd = self._hwnd()
         style = _get_long(hwnd, GWL_EXSTYLE)
         style |= WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        if self.move_mode:
-            style &= ~WS_EX_TRANSPARENT
-        else:
-            style |= WS_EX_TRANSPARENT
+        style &= ~WS_EX_TRANSPARENT
         _set_long(hwnd, GWL_EXSTYLE, style)
 
     def _keep_on_top(self) -> None:
         hwnd = self._hwnd()
-        if self.visible:
+        # Not mid-drag: rewriting EXSTYLE repaints the layered window, which
+        # shows up as a hitch in the drag once every 1.5 s.
+        if self.visible and not self._drag:
             # A parent launched minimized (or a fullscreen app) can leave the
             # window hidden; show it without stealing focus.
             if user32.IsIconic(hwnd):
@@ -189,17 +214,11 @@ class CaptionOverlay:
         self.root.after(1500, self._keep_on_top)
 
     # ---- moving ----------------------------------------------------------
-    def toggle_move(self) -> None:
-        self.move_mode = not self.move_mode
-        self._apply_styles()
-        self.render(list(self._paragraphs))
-
     def _press(self, event) -> None:
-        if self.move_mode:
-            self._drag = (event.x_root - self.x, event.y_root - self.y)
+        self._drag = (event.x_root - self.x, event.y_root - self.y)
 
     def _drag_to(self, event) -> None:
-        if self.move_mode and self._drag:
+        if self._drag:
             self.x = event.x_root - self._drag[0]
             self.y = event.y_root - self._drag[1]
             self._place()
@@ -208,6 +227,8 @@ class CaptionOverlay:
         if self._drag:
             self._drag = None
             self._save_pos()
+            # No forced redraw: render() bailed out before updating _last, so
+            # the next call from the caption loop repaints if anything changed.
 
     def nudge(self, dx: int, dy: int) -> None:
         self.x += dx
@@ -218,7 +239,7 @@ class CaptionOverlay:
     # ---- hotkeys ---------------------------------------------------------
     def _register_hotkeys(self) -> None:
         mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
-        for hk, vk in ((HK_TOGGLE, 0x43), (HK_QUIT, 0x51), (HK_MOVE, 0x4D),
+        for hk, vk in ((HK_TOGGLE, 0x43), (HK_QUIT, 0x51),
                        (HK_UP, 0x26), (HK_DOWN, 0x28),
                        (HK_LEFT, 0x25), (HK_RIGHT, 0x27)):
             user32.RegisterHotKey(None, hk, mods, vk)
@@ -230,8 +251,6 @@ class CaptionOverlay:
             hk = msg.wParam
             if hk == HK_TOGGLE:
                 self.toggle()
-            elif hk == HK_MOVE:
-                self.toggle_move()
             elif hk == HK_QUIT:
                 if self.on_quit:
                     self.on_quit()
@@ -291,28 +310,39 @@ class CaptionOverlay:
 
     def render(self, paragraphs: list[str]) -> None:
         """Draw the most recent lines, newest at the bottom."""
-        key = (tuple(paragraphs), self.move_mode)
+        # captions.py calls this every 8 ms. A full canvas rebuild 125 times a
+        # second competes with the drag for the Tk event loop, so hold off
+        # while the panel is being moved; the next call after release redraws.
+        if self._drag:
+            return
+        key = tuple(paragraphs)
         if key == self._last:
             return
         self._last = key
-        self._paragraphs = list(paragraphs)
 
-        lines: list[str] = []
-        for para in paragraphs:
-            if para and para.strip():
-                lines.extend(self._wrap(para))
-        lines = lines[-self.max_lines:]
+        # One continuous flow, not a line per utterance. The recogniser breaks
+        # lines on silence, and silence does not fall on sentence boundaries:
+        # "I wanted to do something." / "For you." / "So." each claimed a whole
+        # line, leaving the panel full of two-word orphans. Joining first lets
+        # the text fill each line the way the Windows panel does. The breaks
+        # still matter -- they are what keeps the transcript and the audio
+        # trimming correct -- they just stop driving the layout.
+        flow = " ".join(p.strip() for p in paragraphs if p and p.strip())
+        # The recogniser can emit a word twice across a line break when it
+        # mis-reads a drawled word -- a held "guuuys" came back as "guys. this",
+        # so the panel read "this This is great." Collapse an immediate repeat,
+        # keeping the *later* copy: it was produced with more audio, and it is
+        # the one carrying the sentence-start capital ("this This" -> "This").
+        # Display only: the transcript still records what was recognised.
+        words = flow.split()
+        flow = " ".join(w for i, w in enumerate(words)
+                        if i == len(words) - 1 or not _same_word(w, words[i + 1]))
+        lines = self._wrap(flow)[-self.max_lines:]
 
         self.canvas.delete("all")
         if self.style == "panel":
             self.canvas.create_rectangle(0, 0, self.width, self.height,
                                          fill=self.canvas_bg, outline="")
-        if self.move_mode:
-            self.canvas.create_rectangle(1, 1, self.width - 2, self.height - 2,
-                                         outline="#4CC2FF", width=2)
-            if not lines:
-                lines = ["drag me  --  Ctrl+Alt+M to lock"]
-
         if not lines:
             return
 
@@ -330,7 +360,7 @@ class CaptionOverlay:
                                     fill=self.fg, anchor="w")
 
     def close(self) -> None:
-        for hk in (HK_TOGGLE, HK_QUIT, HK_UP, HK_DOWN, HK_MOVE, HK_LEFT, HK_RIGHT):
+        for hk in (HK_TOGGLE, HK_QUIT, HK_UP, HK_DOWN, HK_LEFT, HK_RIGHT):
             user32.UnregisterHotKey(None, hk)
         try:
             self.root.destroy()

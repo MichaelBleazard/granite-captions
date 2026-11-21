@@ -87,7 +87,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+
+    # `lines[-0:]` is the whole list in Python, not none of it, so --lines 0
+    # would draw every caption ever into a panel sized for nothing, and a
+    # negative value gives the window a negative height.
+    if args.lines < 1:
+        parser.error("--lines must be at least 1")
+    if not 0.0 < args.width_pct <= 1.0:
+        parser.error("--width-pct must be above 0 and at most 1")
 
     if args.list_devices:
         from audio_source import list_devices
@@ -136,12 +145,34 @@ def main() -> int:
         nonlocal written
         if transcript is None:
             return
-        while len(engine.history) > written:
-            transcript.write(engine.history[written] + "\n")
-            written += 1
+        new, written = engine.lines_since(written)
+        if not new:
+            return
+        transcript.write("".join(line + "\n" for line in new))
         transcript.flush()
 
-    REDRAW_MS = 8   # overlay redraw cadence (~120 fps)
+    warned = False
+
+    def warn_if_dropping() -> None:
+        """Say it out loud when audio is being thrown away.
+
+        The queue holds 2 s. Past that, blocks are lost and their words never
+        appear -- which looks exactly like a bad model instead of a machine
+        that cannot keep up. Visible with captions-console.bat.
+        """
+        nonlocal warned
+        if cap.dropped and not warned:
+            warned = True
+            print(f"WARNING: dropping audio ({cap.dropped} blocks). The "
+                  f"recogniser is over 2 s behind, so words will be missing. "
+                  f"Raise --step, or check it is not running on the CPU.",
+                  file=sys.stderr)
+
+    # 60 fps, not 120. Re-wrapping a full panel costs 0.41 ms on the Tk thread,
+    # and at 8 ms that was ~5% of a core competing with dragging and the hotkey
+    # pump. Measured word-appearance lag is -57 ms (the live tail shows a word
+    # before it finishes being spoken), so 8 ms more is not perceptible.
+    REDRAW_MS = 16
 
     if args.no_overlay:
         print("Captions (Ctrl+C to quit):")
@@ -153,6 +184,7 @@ def main() -> int:
                     last = text
                     print("\r" + text[-160:].ljust(160), end="", flush=True)
                 drain_transcript()
+                warn_if_dropping()
                 time.sleep(0.08)
         except KeyboardInterrupt:
             print()
@@ -166,8 +198,10 @@ def main() -> int:
         print("Overlay running.  Ctrl+Alt+C hide/show, Ctrl+Alt+Q quit.")
 
         def recent_lines() -> list[str]:
-            # Finished lines scroll up; the live one sits at the bottom.
-            done = engine.history[-(args.lines + 2):]
+            # The overlay reflows these into one stream, so hand it enough
+            # finished lines to fill the panel even when they are a word or
+            # two each; it keeps only the last `--lines` once wrapped.
+            done = engine.history[-(args.lines * 4):]
             live = engine.caption()
             return done + [live] if live else done
 
@@ -185,6 +219,7 @@ def main() -> int:
                 return
             ov.render(recent_lines())
             drain_transcript()
+            warn_if_dropping()
             ov.root.after(REDRAW_MS, tick)
 
         ov.root.after(REDRAW_MS, tick)
@@ -198,6 +233,11 @@ def main() -> int:
     drain_transcript()
     if transcript:
         transcript.close()
+    if cap.dropped:
+        lost = cap.dropped * cap.block_ms / 1000.0
+        print(f"Dropped {cap.dropped} audio blocks ({lost:.1f}s never "
+              f"transcribed) because the recogniser could not keep up.",
+              file=sys.stderr)
     return 0
 
 

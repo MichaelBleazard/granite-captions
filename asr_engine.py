@@ -82,11 +82,25 @@ class GraniteCTC:
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
-        self.dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        if device == "cuda":
+            # bfloat16 needs compute capability 8.0 (Ampere). Turing is 7.5 --
+            # a GTX 1660 Ti is TU116, which has no tensor cores at all -- and
+            # there bf16 is emulated and crawls. Those chips do have dedicated
+            # fp16 units, so use fp16 instead. Identical size in VRAM, and the
+            # decode is done in fp32 either way (`logits.float()` below).
+            major = torch.cuda.get_device_capability(0)[0]
+            self.dtype = torch.bfloat16 if major >= 8 else torch.float16
+        else:
+            self.dtype = torch.float32
 
-        self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        # No trust_remote_code. granite_speech5_ctc is native to transformers
+        # (the config has no auto_map), so the flag bought nothing -- it only
+        # meant that if IBM ever added custom code to that repo it would run
+        # here on the next download, unasked. This exact model id has already
+        # changed under us once.
+        self.processor = AutoProcessor.from_pretrained(model_id)
         self.model = AutoModelForCTC.from_pretrained(
-            model_id, dtype=self.dtype, trust_remote_code=True
+            model_id, dtype=self.dtype
         ).to(device).eval()
 
         cfg = self.model.config

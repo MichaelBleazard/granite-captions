@@ -53,8 +53,18 @@ def run(block_ms, **kw):
     return list(eng.history)
 
 
+def _norm(s):
+    """Compare on words only.
+
+    The model started emitting capitals and full stops partway through this
+    project, so an exact string test against the lower-case truth below scores
+    0/4 however perfectly it transcribes.
+    """
+    return " ".join(w.strip('.,!?;:"\'').casefold() for w in s.split()).strip()
+
+
 def score(lines):
-    return sum(1 for a, b in zip(TRUTH, lines) if a == b)
+    return sum(1 for a, b in zip(TRUTH, lines) if _norm(a) == _norm(b))
 
 
 cases = [

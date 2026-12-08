@@ -432,8 +432,14 @@ class StreamingASR(threading.Thread):
             self._gap_armed = False
 
     def _voiced_seconds(self) -> float:
-        """Seconds of *speech* in the current window, per the gate."""
-        return self.gate.speech_seconds(self.buf_start, self.stream_time)
+        """Seconds of speech in the window that has not been captioned yet.
+
+        Measured from the last line break, not from the start of the buffer:
+        the audio behind the break is deliberately retained as left context and
+        must not read as something new to transcribe.
+        """
+        return self.gate.speech_seconds(max(self.buf_start, self.commit_time),
+                                        self.stream_time)
 
     def _voiced(self, w: Word) -> bool:
         """True when real speech sits under this word.
@@ -467,7 +473,12 @@ class StreamingASR(threading.Thread):
         committed word instead, and only fall back to time when no anchor matches.
         """
         if not self.committed:
-            return words
+            if self.buf_start >= self.commit_time:
+                return words        # nothing behind the mark: stream start
+            # The window still holds the audio from before the last line break,
+            # kept as left context. Those words are already on screen, so emit
+            # only what starts after the break.
+            return [w for w in words if w.start >= self.commit_time - 0.04]
         anchor = self.committed[-1]
         prev = self.committed[-2] if len(self.committed) > 1 else None
         best, best_score = None, -1
@@ -515,15 +526,21 @@ class StreamingASR(threading.Thread):
         self.committed = []
         self._prev_fresh = []
         self.commit_time = cutoff
-        # Trim exactly at the gap, keeping no speech tail. Leaving even 50 ms of
-        # the last word behind is enough to pass the voiced gate on the next pass
-        # (producing a phantom line) and to corrupt the onset of the next
-        # utterance, which is how "take" became "t" and "enemy" became "it".
-        # Cut slightly *past* the gap. The gate is quantised to 32 ms frames, so
-        # trimming exactly at the boundary can still leave a sliver of the last
-        # word behind -- which corrupts the next utterance's onset ("enemy" ->
-        # "and"). The gap is at least `silence_hold` long, so this stays inside it.
-        drop = int((cutoff + 0.08 - self.buf_start) * RATE)
+        # Keep `left_context` of audio from *before* the break. Cutting at the
+        # gap leaves the next utterance to be read cold, and the model then
+        # restarts the sentence: "...getting different dampers than if you"
+        # came out as "different." / "Dampers." / "Then if you". Measured on
+        # that clip -- 0 s of context gives "Dampers than", 2.5 s gives
+        # "getting different dampers than", matching the offline transcript.
+        #
+        # This audio has already been shown, so two things keep it from being
+        # transcribed a second time: `commit_time` marks the break, _new_words
+        # emits nothing that starts before it, and _voiced_seconds only counts
+        # speech after it. Both are needed -- without them the retained speech
+        # comes back as a phantom line, which is why this used to trim to the
+        # gap and why "take" once became "t".
+        drop = int((max(0.0, cutoff + 0.08 - self.left_context)
+                    - self.buf_start) * RATE)
         if drop > 0:
             self.buf = self.buf[drop:]
             self.buf_start += drop / RATE
@@ -565,9 +582,17 @@ class StreamingASR(threading.Thread):
             # catches the sliver of a word left over after a line is finalized,
             # which CTC will otherwise expand into a whole stock phrase.
             if self._voiced_seconds() < self.min_voiced and not self.committed:
-                keep = int(RATE * 0.2)
-                self.buf = self.buf[-keep:]
-                self.buf_start = self.stream_time - self.buf.size / RATE
+                if sil > self.silence_hold * 3:
+                    # Long pause: the next utterance really is a fresh start, so
+                    # let the context go rather than grow the window through the
+                    # whole silence (past 5 s it stops fitting a CUDA graph).
+                    keep_from = self.stream_time - 0.2
+                else:
+                    keep_from = max(0.0, self.commit_time - self.left_context)
+                drop = int((keep_from - self.buf_start) * RATE)
+                if drop > 0:
+                    self.buf = self.buf[drop:]
+                    self.buf_start += drop / RATE
                 self._publish([])
                 continue
 

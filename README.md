@@ -156,16 +156,22 @@ WASAPI loopback capture itself adds nothing measurable (median lag between
 wall-clock and audio received: -5 ms, queue depth 0), so these numbers are the
 whole path. Verify with `bench_capture.py`.
 
-**Under game load.** With War Dogs running (GPU 70-90%), a pass rises from
-~6 ms to ~18 ms and median lag from 25 ms to ~60-80 ms. `process_boost.py`
-(on by default, `--no-boost` to skip) raises CPU and WDDM GPU scheduling
-priority, opts out of EcoQoS, puts the capture thread in MMCSS "Pro Audio" and
-sets a 1 ms timer. Over 3 alternating runs it trimmed the tail (p90 ~240 ->
-~215 ms, max ~305 -> ~270 ms); the median did not move.
+**Under game load.** With a game running (GPU 70-90%), a pass rises from ~6 ms
+to ~18 ms. `process_boost.py` (on by default, `--no-boost` to skip) opts out of
+EcoQoS, raises CPU priority, puts the capture thread in MMCSS "Pro Audio" and
+sets a 1 ms timer. All of that is cheap and takes nothing from the foreground.
 
-**The speed/GPU trade.** `--step 0.01` runs ~100 passes/sec and costs about 23%
-of the GPU. If captions ever cost you frames in a game, `--step 0.03` drops that
-to roughly 8% for about 20 ms more lag.
+**It no longer raises GPU scheduling priority.** It used to, and that was a
+mistake: on WDDM it put captions ahead of the game's frames, so every pass --
+up to 100 a second at the old default -- preempted a frame. It bought a lag
+improvement nobody needed (word-to-screen lag is already negative, meaning a
+word is on screen before it finishes being spoken) and paid for it in stutter,
+in exactly the situation captions are for.
+
+**The speed/GPU trade.** `--step` sets the ceiling on recognition passes per
+second: the 0.04 default allows 25, and 0.01 allows 100. Lower is not better --
+at 0.04, measured median lag is **-70 ms** with all tracked words caught. Raise
+it further (`0.08`) if a game still loses frames.
 
 ## Self-checks
 

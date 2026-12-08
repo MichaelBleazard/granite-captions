@@ -1,10 +1,13 @@
 """Keep captions responsive while a game owns the foreground.
 
 Windows treats a background window as low-value: it applies EcoQoS (efficiency
-mode -- slower clocks, E-core preference), coarse timer resolution, and normal
-GPU scheduling priority. A game at ~70% GPU then makes every CUDA pass queue
-behind its frames. Measured with War Dogs running: a pass went from ~6 ms to
-~20 ms and median lag from 25 ms to 60 ms.
+mode -- slower clocks, E-core preference) and coarse timer resolution. Opting
+out of those is cheap and costs the foreground app nothing.
+
+GPU scheduling priority is deliberately NOT raised any more. It used to be, to
+keep a pass at ~6 ms instead of ~20 ms while a game ran -- but that works by
+preempting the game's frames, and the cost is stutter in the very situation
+captions are for. See boost_process.
 
 Everything here is per-process, needs no admin, and ends when the process exits.
 Each call is best-effort: on failure it is reported and skipped.
@@ -46,8 +49,17 @@ def _kernel32():
     return k32
 
 
-def boost_process(gpu: bool = True) -> list[str]:
-    """Raise this process's CPU/GPU priority and opt it out of EcoQoS."""
+def boost_process(gpu: bool = False) -> list[str]:
+    """Raise this process's CPU priority and opt it out of EcoQoS.
+
+    `gpu` defaults to OFF and should stay off. Raising our GPU scheduling
+    class puts captions AHEAD OF THE GAME in the WDDM queue, so every pass --
+    up to 100 a second -- preempts a frame. That is felt as stutter, and it
+    bought latency nobody needed: measured word-to-screen lag is already
+    negative, meaning a word reaches the screen before it finishes being
+    spoken. Captions are watched while playing; making the game worse to
+    shave milliseconds off a benchmark is the wrong trade.
+    """
     if not _IS_WIN:
         return []
     k32 = _kernel32()

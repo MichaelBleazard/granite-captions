@@ -57,8 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="print captions to the console instead")
 
     tune = p.add_argument_group("recognition")
-    tune.add_argument("--step", type=float, default=0.01,
-                      help="seconds between recognition passes")
+    tune.add_argument("--step", type=float, default=0.04,
+                      help="seconds between recognition passes; lower costs "
+                           "more GPU and can stutter a game")
     tune.add_argument("--right-context", type=float, default=0.65,
                       help="lower = faster captions, higher = fewer rewrites")
     tune.add_argument("--min-buffer", type=float, default=0.05,
